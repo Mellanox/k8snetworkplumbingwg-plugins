@@ -87,11 +87,34 @@ jobs:
           ref: ${{ needs.lookup-most-recent-release-branch.outputs.most_recent_release_branch }}
           fetch-depth: 0
           token: ${{ secrets.GH_TOKEN_NVIDIA_CI_CD }}
+      - name: setup go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: .github/go-version
       - name: Rebase onto upstream branch
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
-          git rebase origin/main
+          # Use main's resolver: the release branch may not have it, or have an
+          # outdated one.
+          resolver="$RUNNER_TEMP/resolve-go-module-conflicts.sh"
+          git show origin/main:.github/scripts/resolve-go-module-conflicts.sh >"$resolver"
+          chmod +x "$resolver"
+          if ! git rebase origin/main; then
+            # A release-branch commit (e.g. a CVE bump of go.mod) can conflict
+            # with the same dependency having been bumped on main. Resolve to
+            # the newer requirement; a commit that main already supersedes
+            # becomes empty and is dropped.
+            for _ in $(seq 20); do
+              "$resolver"
+              GIT_EDITOR=true git rebase --continue && break
+              [ -d "$(git rev-parse --git-path rebase-merge)" ] || break
+            done
+            if [ -d "$(git rev-parse --git-path rebase-merge)" ]; then
+              echo "::error::rebase did not finish"
+              exit 1
+            fi
+          fi
       - name: Push rebased branch
         run: |
           git push origin ${{ needs.lookup-most-recent-release-branch.outputs.most_recent_release_branch }} --force-with-lease

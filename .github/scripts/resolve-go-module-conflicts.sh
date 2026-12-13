@@ -14,10 +14,11 @@
 # limitations under the License.
 
 # Resolves the go.mod/go.sum and GitHub Actions version conflicts left
-# behind by an in-progress merge of upstream into this fork. Dependabot keeps
-# this fork's dependencies ahead of upstream, so both sides regularly rewrite
-# the same block of go.mod, or the same `uses: owner/action@vN` line of a
-# workflow, and the merge stops. Every other kind of conflict needs a human.
+# behind by an in-progress merge of upstream into this fork, or by rebasing a
+# release branch onto the fork's main. Dependabot keeps this fork's
+# dependencies ahead of upstream, so both sides regularly rewrite the same
+# block of go.mod, or the same `uses: owner/action@vN` line of a workflow, and
+# the merge stops. Every other kind of conflict needs a human.
 
 set -euo pipefail
 
