@@ -17,6 +17,7 @@
 package main
 
 import (
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -246,5 +247,101 @@ var _ = Describe("run", func() {
 		Expect(proc.Process.Signal(syscall.SIGTERM)).To(Succeed())
 		Expect(proc.Wait()).To(Succeed())
 		Expect(proc.ProcessState.ExitCode()).To(Equal(0))
+	})
+})
+
+var _ = Describe("dhcpdaemon", func() {
+	var (
+		origArgs []string
+		tmpDir   string
+	)
+
+	BeforeEach(func() {
+		origArgs = os.Args
+		var err error
+		tmpDir, err = os.MkdirTemp("", "entrypoint-dhcp-test-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() {
+			os.Args = origArgs
+			os.RemoveAll(tmpDir)
+		})
+	})
+
+	It("builds default dhcp daemon args when optional flags are unset", func() {
+		args := buildDHCPDaemonArgs(defaultSocketPath, false, 0, 0, 0)
+		Expect(args).To(Equal([]string{"dhcp", "daemon"}))
+	})
+
+	It("builds dhcp daemon args with all optional flags set", func() {
+		args := buildDHCPDaemonArgs("/tmp/custom.sock", true, 15*time.Second, 30*time.Second, 120*time.Second)
+		Expect(args).To(Equal([]string{
+			"dhcp",
+			"daemon",
+			"-socketpath=/tmp/custom.sock",
+			"-broadcast",
+			"-timeout=15s",
+			"-resendmax=30s",
+			"-resendtimeout=2m0s",
+		}))
+	})
+
+	It("returns 1 when dhcp binary does not exist", func() {
+		os.Args = []string{"entrypoint", "--dhcpdaemon", "--cni-bin-src-dir=" + tmpDir}
+		Expect(run()).To(Equal(1))
+	})
+
+	It("refuses to remove a non-socket file at socketpath", func() {
+		regularFile := writeTempFile(tmpDir, "not-a-socket", []byte("keep-me"), 0o600)
+		Expect(cleanupStaleSocket(regularFile)).To(HaveOccurred())
+		Expect(regularFile).To(BeAnExistingFile())
+	})
+
+	It("refuses to remove a live listening Unix socket", func() {
+		liveSocket := filepath.Join(tmpDir, "live.sock")
+		l, err := net.Listen("unix", liveSocket)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(l.Close)
+
+		Expect(cleanupStaleSocket(liveSocket)).To(HaveOccurred())
+		Expect(liveSocket).To(BeAnExistingFile())
+	})
+
+	It("removes stale socket and execs dhcp daemon with matching flags", func() {
+		srcDir, err := os.MkdirTemp("", "entrypoint-dhcp-src-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(os.RemoveAll, srcDir)
+
+		staleSocket := filepath.Join(tmpDir, "dhcp.sock")
+		l, err := net.Listen("unix", staleSocket)
+		Expect(err).NotTo(HaveOccurred())
+		l.(*net.UnixListener).SetUnlinkOnClose(false)
+		Expect(l.Close()).To(Succeed())
+
+		argsOut := filepath.Join(tmpDir, "dhcp-args.txt")
+		fakeDHCP := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" + argsOut + "\"\n"
+		writeTempFile(srcDir, "dhcp", []byte(fakeDHCP), 0o755)
+
+		entrypointBin := filepath.Join(tmpDir, "entrypoint")
+		buildOut, err := exec.Command("go", "build", "-o", entrypointBin, ".").CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), "go build failed: %s", buildOut)
+
+		proc := exec.Command(entrypointBin,
+			"--dhcpdaemon",
+			"--cni-bin-src-dir="+srcDir,
+			"--socketpath="+staleSocket,
+			"--broadcast",
+			"--timeout=15s",
+			"--resendmax=62s",
+			"--resendtimeout=208s",
+		)
+		out, err := proc.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), "entrypoint failed: %s", out)
+
+		_, statErr := os.Stat(staleSocket)
+		Expect(os.IsNotExist(statErr)).To(BeTrue())
+
+		gotArgs, err := os.ReadFile(argsOut)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(gotArgs)).To(Equal("daemon\n-socketpath=" + staleSocket + "\n-broadcast\n-timeout=15s\n-resendmax=1m2s\n-resendtimeout=3m28s\n"))
 	})
 })
