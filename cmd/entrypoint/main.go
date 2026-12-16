@@ -20,15 +20,18 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 const (
 	defaultCNIBinSrcDir = "/usr/src/cni/bin"
 	defaultCNIBinDir    = "/host/opt/cni/bin"
+	defaultSocketPath   = "/run/cni/dhcp.sock"
 )
 
 func usage() {
@@ -39,14 +42,26 @@ func usage() {
 			"./entrypoint\n"+
 			"\t-h --help\n"+
 			"\t--cni-bin-src-dir=%s\n"+
-			"\t--cni-bin-dir=%s\n",
-		defaultCNIBinSrcDir, defaultCNIBinDir)
+			"\t--cni-bin-dir=%s\n"+
+			"\t--dhcpdaemon\n"+
+			"\t--socketpath=%s\n"+
+			"\t--broadcast\n"+
+			"\t--timeout=<duration>\n"+
+			"\t--resendmax=<duration>\n"+
+			"\t--resendtimeout=<duration>\n",
+		defaultCNIBinSrcDir, defaultCNIBinDir, defaultSocketPath)
 }
 
 func run() int {
 	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 	cniBinSrcDir := fs.String("cni-bin-src-dir", defaultCNIBinSrcDir, "Source directory containing CNI plugin binaries")
 	cniBinDir := fs.String("cni-bin-dir", defaultCNIBinDir, "CNI binary destination directory")
+	dhcpDaemon := fs.Bool("dhcpdaemon", false, "Run the CNI DHCP daemon")
+	socketPath := fs.String("socketpath", defaultSocketPath, "DHCP daemon socket path (used with --dhcpdaemon)")
+	broadcast := fs.Bool("broadcast", false, "Broadcast DHCP leases (used with --dhcpdaemon)")
+	timeout := fs.Duration("timeout", 0, "DHCP client timeout duration for each request (used with --dhcpdaemon)")
+	resendMax := fs.Duration("resendmax", 0, "DHCP client max resend delay between requests (used with --dhcpdaemon)")
+	resendTimeout := fs.Duration("resendtimeout", 0, "DHCP client resend timeout (used with --dhcpdaemon)")
 	fs.Usage = usage
 
 	err := fs.Parse(os.Args[1:])
@@ -59,6 +74,10 @@ func run() int {
 	if !filepath.IsAbs(cniBinSrcDirClean) {
 		fmt.Fprintf(os.Stderr, "cni-bin-src-dir must be an absolute path, got: %s\n", *cniBinSrcDir)
 		return 1
+	}
+
+	if *dhcpDaemon {
+		return runDHCPDaemon(cniBinSrcDirClean, *socketPath, *broadcast, *timeout, *resendMax, *resendTimeout)
 	}
 
 	cniBinDirClean := filepath.Clean(*cniBinDir)
@@ -179,6 +198,71 @@ func copyFileAtomic(srcFilePath, destDir, tempFileName, destFileName string) err
 	}
 
 	return nil
+}
+
+func buildDHCPDaemonArgs(socketPath string, broadcast bool, timeout, resendMax, resendTimeout time.Duration) []string {
+	args := []string{"dhcp", "daemon"}
+	if socketPath != "" && socketPath != defaultSocketPath {
+		args = append(args, "-socketpath="+socketPath)
+	}
+	if broadcast {
+		args = append(args, "-broadcast")
+	}
+	if timeout > 0 {
+		args = append(args, "-timeout="+timeout.String())
+	}
+	if resendMax > 0 {
+		args = append(args, "-resendmax="+resendMax.String())
+	}
+	if resendTimeout > 0 {
+		args = append(args, "-resendtimeout="+resendTimeout.String())
+	}
+	return args
+}
+
+func cleanupStaleSocket(socketPath string) error {
+	info, err := os.Lstat(socketPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat socket %q: %w", socketPath, err)
+	}
+
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("socket path %q exists and is not a Unix socket", socketPath)
+	}
+
+	conn, err := net.DialTimeout("unix", socketPath, time.Second)
+	if err == nil {
+		_ = conn.Close()
+		return fmt.Errorf("another DHCP daemon is already listening on %q", socketPath)
+	}
+
+	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove stale socket %q: %w", socketPath, err)
+	}
+	return nil
+}
+
+func runDHCPDaemon(cniBinSrcDir, socketPath string, broadcast bool, timeout, resendMax, resendTimeout time.Duration) int {
+	dhcpBin := filepath.Join(cniBinSrcDir, "dhcp")
+	if _, err := os.Stat(dhcpBin); err != nil {
+		fmt.Fprintf(os.Stderr, "dhcp binary %q not found: %v\n", dhcpBin, err)
+		return 1
+	}
+
+	if err := cleanupStaleSocket(socketPath); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to prepare socket %q: %v\n", socketPath, err)
+		return 1
+	}
+
+	dhcpArgs := buildDHCPDaemonArgs(socketPath, broadcast, timeout, resendMax, resendTimeout)
+	if err := syscall.Exec(dhcpBin, dhcpArgs, os.Environ()); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to exec dhcp daemon %q: %v\n", dhcpBin, err)
+		return 1
+	}
+	return 0
 }
 
 func main() {
