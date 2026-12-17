@@ -26,10 +26,18 @@ COPY build_linux.sh ./
 
 RUN ./build_linux.sh -ldflags "-extldflags -static -X github.com/containernetworking/plugins/pkg/utils/buildversion.BuildVersion=${VERSION}"
 
+# Distroless bases ship /var/run as a real directory instead of a symlink to
+# /run. The dhcp daemon resolves the netns path given by the runtime
+# (/var/run/netns/cni-*) against its own filesystem, while the DaemonSet only
+# mounts the host netns at /run/netns, so DHCP.Allocate fails (Statfs: no such
+# file or directory) without this link.
+RUN mkdir -p /var-run-link/var && ln -s /run /var-run-link/var/run
+
 FROM ${BASE_IMAGE_GO_DISTROLESS:-nvcr.io/nvidia/distroless/go:v4.0.2} AS entrypoint
 
 USER 0:0
 
+COPY --from=builder /var-run-link/ /
 COPY --from=builder /usr/src/plugins/bin /usr/src/cni/bin
 COPY --from=builder /usr/src/plugins/pkg /src/pkg
 COPY --from=builder /usr/src/plugins/plugins /src/plugins
